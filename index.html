@@ -554,23 +554,45 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     return out;
   }
 
+  /** PolyBLEP correction: band-limited saw / square / pulse so synths don't alias into harsh digital noise. */
+  function blep(t, dt) {
+    if (t < dt) { t /= dt; return t + t - t * t - 1; }
+    if (t > 1 - dt) { t = (t - 1) / dt; return t * t + t + t + 1; }
+    return 0;
+  }
+  function sawB(ph, dt) { var t = ph - Math.floor(ph); return 2 * t - 1 - blep(t, dt); }
+  function sqB(ph, dt) { var t = ph - Math.floor(ph), v = t < 0.5 ? 1 : -1; return v + blep(t, dt) - blep((t + 0.5) % 1, dt); }
+  function pulseB(ph, dt, duty) { var t = ph - Math.floor(ph), v = t < duty ? 1 : -1; return v + blep(t, dt) - blep((t + 1 - duty) % 1, dt); }
+
   function sat(x, k) { return Math.tanh(x * k) / Math.tanh(k); }
   function saw(ph) { return 2 * (ph - Math.floor(ph)) - 1; }
   function sq(ph) { return (ph - Math.floor(ph)) < 0.5 ? 1 : -1; }
+
+  /** Harmonic enhancer for low sounds: adds saturated overtones above ~130 Hz so kicks and subs still read on phone speakers. */
+  function warm(buf, sr, amt, drive) {
+    var n = buf.length, out = new Float32Array(n), a1 = 1 - Math.exp(-TAU * 220 / sr), ah = 1 - Math.exp(-TAU * 130 / sr), l1 = 0, l2 = 0, h1 = 0, h2 = 0, k = drive || 4, kn = Math.tanh(k);
+    for (var i = 0; i < n; i++) {
+      l1 += a1 * (buf[i] - l1); l2 += a1 * (l1 - l2);
+      var sa = Math.tanh(l2 * k) / kn; h1 += ah * (sa - h1); var hp1 = sa - h1; h2 += ah * (hp1 - h2);
+      out[i] = buf[i] + amt * (hp1 - h2);
+    }
+    return out;
+  }
 
   /* ---------- drums ---------- */
 
   /** Sine kick with exponential pitch sweep, optional click and drive. */
   function kick(sr, o) {
     var r = rng(o.seed || 1), hp = biquad('hp', o.clickF || 2500, 0.8, sr), ph = 0;
-    return finish(build(sr, o.len, function (t) {
+    var raw = build(sr, o.len, function (t) {
       var f = o.f1 + (o.f0 - o.f1) * Math.exp(-t * o.sweep);
       ph += TAU * f / sr;
       var s = Math.sin(ph) * Math.exp(-t / o.dec);
       if (o.click) s += hp(r() * 2 - 1) * Math.exp(-t * 420) * o.click;
       if (o.drive) s = sat(s, o.drive);
       return s;
-    }), sr, 0.95);
+    });
+    return finish(warm(raw, sr, 0.4, 4), sr, 0.95);
   }
 
   /** Two-oscillator body + band-limited noise snare. */
@@ -595,7 +617,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
       att = o.attack || 0.0008;
     return finish(build(sr, o.len, function (t) {
       var s = 0, i;
-      for (i = 0; i < 6; i++) { ph[i] += HATF[i] * o.pitch / sr; s += ph[i] % 1 < 0.5 ? 1 : -1; }
+      for (i = 0; i < 6; i++) { ph[i] += HATF[i] * o.pitch / sr; s += sqB(ph[i], HATF[i] * o.pitch / sr); }
       s = (s / 6) * (1 - o.noise) + (r() * 2 - 1) * o.noise;
       s = bp(hp(s)) * 2;
       return s * Math.exp(-t / o.dec) * (t < att ? t / att : 1);
@@ -639,7 +661,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     var p1 = 0, p2 = 0, bp = biquad('bp', o.bp || 2600, 1.1, sr);
     return finish(build(sr, o.len || 0.55, function (t) {
       p1 += o.f1 / sr; p2 += o.f2 / sr;
-      var s = bp((sq(p1) + sq(p2)) * 0.5);
+      var s = bp((sqB(p1, o.f1 / sr) + sqB(p2, o.f2 / sr)) * 0.5);
       return s * (Math.exp(-t / 0.014) * 0.65 + Math.exp(-t / o.dec) * 0.35) * 3;
     }), sr);
   }
@@ -718,7 +740,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
       var s = 0;
       for (var k = 0; k < n; k++) {
         ph1[k] += freqs[k] * 0.9975 / sr; ph2[k] += freqs[k] * 1.0025 / sr;
-        s += saw(ph1[k]) + saw(ph2[k]);
+        s += sawB(ph1[k], freqs[k] * 0.9975 / sr) + sawB(ph2[k], freqs[k] * 1.0025 / sr);
       }
       s /= n * 2;
       var fc = (o.fc1 || 3200) * Math.exp(-t * (o.fcd || 7)) + (o.fc0 || 500);
@@ -741,12 +763,13 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
 
   function sub(sr, o) {
     var ph = 0;
-    return finish(build(sr, o.len || 1.0, function (t) {
+    var raw = build(sr, o.len || 1.0, function (t) {
       var f = o.f * (1 + (o.slide || 0) * Math.exp(-t * 6));
       ph += TAU * f / sr;
-      var s = Math.sin(ph) + 0.28 * Math.sin(ph * 2) + 0.1 * Math.sin(ph * 3);
+      var s = Math.sin(ph) + 0.42 * Math.sin(ph * 2) + 0.22 * Math.sin(ph * 3) + 0.1 * Math.sin(ph * 4);
       return sat(s * 0.9, 1.8) * Math.exp(-t / (o.dec || 0.5)) * Math.min(1, t / 0.003);
-    }), sr, 0.95);
+    });
+    return finish(warm(raw, sr, 0.35, 3.5), sr, 0.95);
   }
 
   /** Karplus–Strong plucked string. */
@@ -768,7 +791,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     return finish(build(sr, 1.8, function (t) {
       var s = 0, k, j;
       for (k = 0; k < n; k++) for (j = 0; j < 3; j++) {
-        var idx = k * 3 + j; ph[idx] += freqs[k] * (1 + (j - 1) * 0.004) / sr; s += saw(ph[idx]);
+        var idx = k * 3 + j, dtp = freqs[k] * (1 + (j - 1) * 0.004) / sr; ph[idx] += dtp; s += sawB(ph[idx], dtp);
       }
       s /= n * 3;
       var a = 1 - Math.exp(-TAU * 1100 / sr); z += a * (s - z);
@@ -797,13 +820,13 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
   /* ---------- fx ---------- */
 
   function vinylCrackle(sr) {
-    var r = rng(51), hp = biquad('hp', 1800, 0.7, sr), lp = biquad('lp', 9000, 0.7, sr);
+    var r = rng(51), hp = biquad('hp', 1500, 0.7, sr), lp = biquad('lp', 7500, 0.7, sr);
     return finish(build(sr, 1.2, function () {
-      var s = (r() * 2 - 1) * 0.015;
-      if (r() > 0.9985) s += (r() * 2 - 1) * (0.4 + r() * 0.6);
-      if (r() > 0.99995) s += (r() > 0.5 ? 1 : -1);
+      var s = (r() * 2 - 1) * 0.02;                                   // soft noise bed
+      if (r() > 0.99975) s += (r() > 0.5 ? 1 : -1) * (0.08 + r() * 0.3); // small ticks (~10 per second)
+      if (r() > 0.999995) s += (r() > 0.5 ? 1 : -1) * 0.55;             // the occasional bigger pop
       return lp(hp(s));
-    }), sr, 0.8, 0.02);
+    }), sr, 0.45, 0.02);
   }
 
   function riser(sr, len, up) {
@@ -882,7 +905,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     return finish(build(sr, len || 1.2, function (t) {
       var det = 1 + 0.007 * Math.sin(TAU * 0.35 * t);
       p1 += f * det / sr; p2 += f / det * 1.004 / sr; ps += f / sr;
-      var s = saw(p1) * 0.5 + saw(p2) * 0.5, fc = 380 + 900 * Math.exp(-t * 2.5);
+      var s = sawB(p1, f * det / sr) * 0.5 + sawB(p2, f / det * 1.004 / sr) * 0.5, fc = 380 + 900 * Math.exp(-t * 2.5);
       s = lp(s, fc, sr) * 1.4 + Math.sin(TAU * ps) * 0.6;
       return sat(s, 1.6) * Math.min(1, t / 0.005) * Math.exp(-t / 0.9);
     }), sr, 0.92);
@@ -893,7 +916,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     var ph = 0, low = 0, band = 0;
     return finish(build(sr, len || 0.6, function (t) {
       ph += f / sr;
-      var x = saw(ph), fc = 220 + 2600 * Math.exp(-t * 14);
+      var x = sawB(ph, f / sr), fc = 220 + 2600 * Math.exp(-t * 14);
       var fq = 2 * Math.sin(Math.PI * Math.min(fc, sr / 6) / sr);
       low += fq * band; var high = x - low - 0.14 * band; band += fq * high;
       return Math.tanh(low * 2.2) * Math.min(1, t / 0.003) * Math.exp(-t / 0.28);
@@ -935,7 +958,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     var ph = 0, lp = lp2();
     return finish(build(sr, len || 0.8, function (t) {
       ph += f * (1 + 0.004 * Math.sin(TAU * 5.2 * t) * Math.min(1, t * 3)) / sr;
-      var s = square ? sq(ph) : saw(ph), fc = 1400 + 4000 * Math.exp(-t * 6);
+      var s = square ? sqB(ph, f / sr) : sawB(ph, f / sr), fc = 1400 + 4000 * Math.exp(-t * 6);
       return lp(s, fc, sr) * Math.min(1, t / 0.006) * Math.exp(-t / 0.45);
     }), sr, 0.88);
   }
@@ -987,8 +1010,8 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     var buf = build(sr, len, function (t) {
       var s = 0, j, kk;
       for (j = 0; j < freqs.length; j++) for (kk = 0; kk < voices; kk++) {
-        var ix = j * voices + kk, det = 1 + (kk - 2) * (o.det || 0.0045) + 0.0006 * Math.sin(TAU * (0.2 + 0.07 * kk) * t);
-        ph[ix] += freqs[j] * det / sr; s += o.sq ? (sq(ph[ix]) * 0.6 + Math.sin(TAU * ph[ix]) * 0.4) : saw(ph[ix]);
+        var ix = j * voices + kk, det = 1 + (kk - 2) * (o.det || 0.0045) + 0.0006 * Math.sin(TAU * (0.2 + 0.07 * kk) * t), dtl = freqs[j] * det / sr;
+        ph[ix] += dtl; s += o.sq ? (sqB(ph[ix], dtl) * 0.6 + Math.sin(TAU * ph[ix]) * 0.4) : sawB(ph[ix], dtl);
       }
       s /= freqs.length * voices * 0.55;
       var fc = (o.fc0 || 700) + (o.fcm || 1400) * (0.5 + 0.5 * Math.sin(TAU * 0.35 * t - 1.2)) + (o.sweep ? o.sweep * t : 0), f = 1 - Math.exp(-TAU * fc / sr);
@@ -1057,7 +1080,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
   function superSaw(sr, f, len) {
     var ph = [0, 0, 0, 0, 0, 0, 0], det = [-0.011, -0.007, -0.003, 0, 0.003, 0.007, 0.011], lp = lp2();
     return finish(build(sr, len || 0.9, function (t) {
-      var s = 0, i; for (i = 0; i < 7; i++) { ph[i] += f * (1 + det[i]) / sr; s += saw(ph[i] + i * 0.1); }
+      var s = 0, i; for (i = 0; i < 7; i++) { ph[i] += f * (1 + det[i]) / sr; s += sawB(ph[i] + i * 0.1, f * (1 + det[i]) / sr); }
       return lp(s / 5, 1800 + 5000 * Math.exp(-t * 4), sr) * Math.min(1, t / 0.008) * Math.exp(-t / 0.55);
     }), sr, 0.88);
   }
@@ -1069,7 +1092,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
 
   function pulseLead(sr, f, duty, len) {
     var ph = 0;
-    return finish(build(sr, len || 0.5, function (t) { ph += f / sr; var p = ph - Math.floor(ph); return (p < duty ? 1 : -1) * Math.min(1, t / 0.002) * Math.exp(-t / 0.28); }), sr, 0.8);
+    return finish(build(sr, len || 0.5, function (t) { ph += f / sr; return pulseB(ph, f / sr, duty) * Math.min(1, t / 0.002) * Math.exp(-t / 0.28); }), sr, 0.8);
   }
 
   function vibes(sr, f) {
@@ -1085,7 +1108,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
   root.DCDSP3 = { smear: smear, padLush: padLush, choirPad: choirPad, glassPad: glassPad, airPad: airPad, swell: swell, stackChord: stackChord, superSaw: superSaw, fmLead: fmLead, pulseLead: pulseLead, vibes: vibes, kalimba: kalimba };
 
   root.DCDSP = {
-    rng: rng, biquad: biquad, build: build, finish: finish, reverse: reverse,
+    sawB: sawB, sqB: sqB, pulseB: pulseB, warm: warm, rng: rng, biquad: biquad, build: build, finish: finish, reverse: reverse,
     kick: kick, snare: snare, hat: hat, clap: clap, rim: rim, tom: tom, cowbell: cowbell,
     clave: clave, shaker: shaker, tambourine: tambourine, guiro: guiro, snap: snap, blip: blip,
     cymbal: cymbal, ride: ride, chord: chord, rhodes: rhodes, sub: sub, pluck: pluck,
@@ -1441,13 +1464,35 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
 
   var KITS = DRUM_FLAVORS.map(drumKit).concat([melodicKit(), fxKit(), bassKit(), synthKit(), drumKit('soul'), worldKit(), userKit(), userKit(), userKit(), userKit(), userKit(), userKit(), userKit(), userKit(), userKit(), userKit(), userKit(), userKit(), userKit(), userKit(), userKit(), userKit(), chordKit(), soulChordKit(), padKit(), leadKit()]);
 
+  /* ---- loudness balancing: every sound is trimmed so a kick, a hat and a pad sit where they would in a real mix ---- */
+  var TARGET_DB = { kick: -14, snare: -15, clap: -16, hat: -22, cym: -24, tom: -16, rim: -18, perc: -20, shaker: -23, bass: -16, chord: -21, pad: -26, lead: -21, fx: -21 };
+  function category(spec) {
+    var n = spec.name.toLowerCase(), t = spec.tag;
+    if (t === 'Bass') return 'bass';
+    if (t === 'FX') return 'fx';
+    if (t === 'Melodic') return /pad|strings|choir|glass|air|swell|evolving|warm|dark|poly/.test(n) ? 'pad' : /lead|pluck|bell|vibes|kalimba|harp|pulse|saw|square|fm |zap|arp/.test(n) ? 'lead' : 'chord';
+    if (t === 'Perc') return /shaker|tamb|guiro|triangle|snap|swish|woodblock|clave/.test(n) ? 'shaker' : /conga|bongo|tom|timbale/.test(n) ? 'tom' : 'perc';
+    if (/kick/.test(n)) return 'kick'; if (/snare/.test(n)) return 'snare'; if (/clap/.test(n)) return 'clap'; if (/hat/.test(n)) return 'hat';
+    if (/crash|ride/.test(n)) return 'cym'; if (/tom/.test(n)) return 'tom'; if (/rim/.test(n)) return 'rim';
+    return 'perc';
+  }
+  /** Gain that brings the loudest 400 ms of a sound to its category's target RMS, never pushing peaks past +0.8 dB. */
+  function loudGain(spec, data, sr) {
+    var w = Math.round(sr * 0.4), hop = Math.round(sr * 0.1), best = 0, a, i, pk = 0;
+    for (i = 0; i < data.length; i++) { var v = Math.abs(data[i]); if (v > pk) pk = v; }
+    for (a = 0; a < data.length; a += hop) { var b = Math.min(data.length, a + w), sum = 0; for (i = a; i < b; i++) sum += data[i] * data[i]; var r = Math.sqrt(sum / (b - a)); if (r > best) best = r; if (b >= data.length) break; }
+    if (best < 1e-6 || pk < 1e-6) return spec.gain;
+    var g = Math.pow(10, TARGET_DB[category(spec)] / 20) / best;
+    return Math.max(0.05, Math.min(g, 1.09 / pk));
+  }
+
   /** Generates one kit (16 Float32Arrays) at the requested sample rate. */
   function generateKit(bank, sr) {
     return KITS[bank].map(function (spec, i) {
       var data;
       if (!spec.gen) data = null;
       else try { data = spec.gen(sr); } catch (e) { data = new Float32Array(Math.floor(sr * 0.1)); }
-      return { id: bank * 16 + i, bank: bank, index: i, name: spec.name, tag: spec.tag, gain: spec.gain, choke: spec.choke, data: data };
+      return { id: bank * 16 + i, bank: bank, index: i, name: spec.name, tag: spec.tag, gain: data ? loudGain(spec, data, sr) : spec.gain, choke: spec.choke, data: data };
     });
   }
 
@@ -1545,7 +1590,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
   root.DCKits = {
     KITS: KITS, KIT_NAMES: KIT_NAMES, FLAVOR: FLAVOR, NBANKS: NBANKS, NFACTORY: NFACTORY, USER0: USER0, NUSER: NUSER, isUser: isUser, isDemoSlot: isDemoSlot, SLOTS: SLOTS, LANES: LANES, NPATTERNS: NPATTERNS, patternSlotName: patternSlotName, isDrumKit: isDrumKit, PATTERNS: PATTERNS, generateKit: generateKit,
     buildPattern: buildPattern, emptyPattern: emptyPattern, normalizePattern: normalizePattern, setSlot: setSlot, firstFreeSlot: firstFreeSlot, CONDS: CONDS, DIRS: DIRS, MAXSTEPS: MAXSTEPS, parseLane: parseLane, GM_DRUMS: GM_DRUMS,
-    CATEGORIES: ['All', 'Drums', 'Perc', 'Bass', 'Melodic', 'FX', 'User', 'Favs']
+    category: category, TARGET_DB: TARGET_DB, CATEGORIES: ['All', 'Drums', 'Perc', 'Bass', 'Melodic', 'FX', 'User', 'Favs']
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = root.DCKits;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -1594,10 +1639,12 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     var FL = K.FLAVOR.soul;
     function memo(key, fn) { return cache[key] || (cache[key] = fn()); }
     /** Adds a buffer into the loop, wrapping so tails fold back into the start (seamless loop). */
-    var tgt = out;
-    function add(buf, t, g) { var i0 = Math.round(t * sr); for (var i = 0; i < buf.length; i++) { var j = (i0 + i) % N; tgt[j] += buf[i] * g; } }
+    var parts = {}, curPart = 'drums', forced = false;
+    function part(n) { return parts[n] || (parts[n] = new Float32Array(N)); }
+    function setPart(n) { if (!forced) curPart = n; }
+    function add(buf, t, g) { var tg = part(curPart), i0 = Math.round(t * sr); for (var i = 0; i < buf.length; i++) tg[(i0 + i) % N] += buf[i] * g; }
     /** Renders a part into its own layer, post-processes it (e.g. echo) and mixes it in. */
-    function layer(fn, post) { tgt = new Float32Array(N); fn(); if (post) post(tgt); for (var q = 0; q < N; q++) out[q] += tgt[q]; tgt = out; }
+    function layer(name, fn, post) { var sv = curPart, sf = forced; curPart = name; forced = true; fn(); if (post) post(part(name)); curPart = sv; forced = sf; }
     function echo(buf, time, fb, taps, mix) { var d = Math.round(time * sr), src = buf.slice(); for (var k = 1; k <= taps; k++) { var g = Math.pow(fb, k) * mix; for (var i = 0; i < N; i++) buf[(i + d * k) % N] += src[i] * g; } }
     function stepTime(bar, st) { var n = bar * 16 + st; return n * stepT + (st % 2 === 1 ? stepT * swing : 0); }
     function hits(pattern, bar, fn) {
@@ -1608,24 +1655,34 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     var chh = memo('ch', function () { return D.hat(sr, FL.chh); }), ohh = memo('oh', function () { return D.hat(sr, FL.ohh); });
     var rim = memo('r', function () { return D.rim(sr, FL.rim); }), tamb = memo('t', function () { return D.tambourine(sr); });
     var brush = memo('b', function () { return D.noiseHit(sr, { len: 0.3, dec: 0.12, lp: 7000, hp: 2500, seed: 77 }); });
+    /** Gain that brings a sound's short-term (400 ms) RMS to `db` dBFS, so a kick and a hat sit where a drummer would put them. */
+    function lg(buf, db) {
+      var w = Math.round(sr * 0.4), hop = Math.round(sr * 0.1), best = 0, a, i;
+      for (a = 0; a < buf.length; a += hop) { var b = Math.min(buf.length, a + w), sum = 0; for (i = a; i < b; i++) sum += buf[i] * buf[i]; var r = Math.sqrt(sum / (b - a)); if (r > best) best = r; if (b >= buf.length) break; }
+      return best > 1e-6 ? Math.pow(10, db / 20) / best : 1;
+    }
+    var kG = lg(kick, -16), sG = lg(snare, -15), hG = lg(chh, -22), oG = lg(ohh, -22), rG = lg(rim, -18), tG = lg(tamb, -23), bG = lg(brush, -21);
     function drums(spec) {
+      setPart('drums');
       for (var b = 0; b < def.bars; b++) {
-        if (spec.k) hits(spec.k, b, function (i, v, t) { add(kick, t, 0.95 * v); });
-        if (spec.s) hits(spec.s, b, function (i, v, t) { add(snare, t, 0.8 * v); });
-        if (spec.h) hits(spec.h, b, function (i, v, t) { add(chh, t, 0.34 * v); });
-        if (spec.o) hits(spec.o, b, function (i, v, t) { add(ohh, t, 0.3 * v); });
-        if (spec.r) hits(spec.r, b, function (i, v, t) { add(rim, t, 0.35 * v); });
-        if (spec.t) hits(spec.t, b, function (i, v, t) { add(tamb, t, 0.2 * v); });
-        if (spec.b) hits(spec.b, b, function (i, v, t) { add(brush, t, 0.5 * v); });
+        if (spec.k) hits(spec.k, b, function (i, v, t) { add(kick, t, kG * v); });
+        if (spec.s) hits(spec.s, b, function (i, v, t) { add(snare, t, sG * v); });
+        if (spec.h) hits(spec.h, b, function (i, v, t) { add(chh, t, hG * v); });
+        if (spec.o) hits(spec.o, b, function (i, v, t) { add(ohh, t, oG * v); });
+        if (spec.r) hits(spec.r, b, function (i, v, t) { add(rim, t, rG * v); });
+        if (spec.t) hits(spec.t, b, function (i, v, t) { add(tamb, t, tG * v); });
+        if (spec.b) hits(spec.b, b, function (i, v, t) { add(brush, t, bG * v); });
       }
     }
     function chords(list, pattern, make, gain, strum) {
+      setPart('harmony');
       for (var b = 0; b < def.bars; b++) {
         var ch = list[b % list.length];
         hits(pattern, b, function (i, v, t) { ch.forEach(function (f, k) { add(make(f, ch), t + k * (strum || 0.007), gain * v); }); });
       }
     }
     function bass(notes, pattern, make, gain) {
+      setPart('bass');
       for (var b = 0; b < def.bars; b++) hits(pattern, b, function (i, v, t) { add(make(notes[b % notes.length]), t, gain * v); });
     }
     var rh = function (f) { return memo('rh' + f, function () { return D.rhodes(sr, f); }); };
@@ -1643,6 +1700,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
       drums({ k: 'X.....x...x.....', s: '....X.......X...', h: 'x.x.x.x.x.x.x.x.', o: ['................', '................', '................', '.............x..'], r: ['..o.............', '................', '..o.............', '...........o....'] });
     } else if (id === 'strings') {
       var strs = function (f, ch) { return memo('st' + ch.join(','), function () { return D.padSound(sr, ch); }); };
+      setPart('harmony');
       for (var b = 0; b < def.bars; b++) { var chd = [F.Am9s, F.Dm9s, F.G7, F.Cmaj7][b]; add(strs(0, chd), stepTime(b, 0), 0.34); }
       for (var b2 = 0; b2 < def.bars; b2++) {
         var cc = [F.Am9s, F.Dm9s, F.G7, F.Cmaj7][b2];
@@ -1662,7 +1720,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
       drums({ k: 'X...X...X...X...', s: '....X.......X...', h: 'x.x.x.x.x.x.x.x.', o: '..x...x...x...x.', t: 'x.x.x.x.x.x.x.x.' });
     } else if (id === 'dub') {
       var skank = function (f, ch) { return memo('sk' + f, function () { return D.organ(sr, [f], 0.22); }); };
-      layer(function () { chords([[57, 60, 64, 67].map(hz), [50, 53, 57, 60].map(hz)], '..x...x...x...x.', skank, 0.2, 0.002); }, function (b) { echo(b, beat * 0.75, 0.52, 4, 0.8); });
+      layer('skank', function () { chords([[57, 60, 64, 67].map(hz), [50, 53, 57, 60].map(hz)], '..x...x...x...x.', skank, 0.2, 0.002); }, function (b) { echo(b, beat * 0.75, 0.52, 4, 0.8); });
       bass([55, 73.42, 55, 82.41], ['X.....x...X.....', 'X.....x...X.....', 'X.....x...X.....', 'X.....x...X.x...'], function (f) { return memo('sb' + f, function () { return D.sub(sr, { f: f, len: 1.1, dec: 0.8 }); }); }, 1.0);
       drums({ k: '........X.......', s: '........X.......', r: '........o.......', h: 'x.x.x.x.x.x.x.x.' });
     } else if (id === 'boogie') {
@@ -1674,6 +1732,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     } else if (id === 'gospel') {
       var orgn = function (f, ch) { return memo('og' + ch.join(','), function () { return D.organ(sr, ch, 1.9); }); };
       var chs = [[48, 52, 55, 60], [53, 57, 60, 65], [55, 59, 62, 67], [57, 60, 64, 67]].map(function (c) { return c.map(hz); });
+      setPart('harmony');
       for (var gb = 0; gb < def.bars; gb++) { add(orgn(0, chs[gb]), stepTime(gb, 0), 0.3); add(orgn(0, chs[gb]), stepTime(gb, 8), 0.26); }
       bass([65.41, 87.31, 98, 110], 'X...x...X...x...', sub, 0.9);
       drums({ k: 'X.....x...X.....', s: '....X.......X...', r: '.o..............', h: 'x.x.x.x.x.x.x.x.', o: ['................', '................', '................', '..............x.'], t: '..x...x...x...x.' });
@@ -1681,6 +1740,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
       var cg = function (f, dec, click, seed) { return memo('cg' + f + seed, function () { return D.tom(sr, { f: f, bend: 0.25, sweep: 60, dec: dec, click: click, seed: seed }); }); };
       var cLow = cg(200, 0.2, 0.1, 201), cSlap = cg(330, 0.07, 0.5, 202), bLo = cg(330, 0.1, 0.2, 203), bHi = cg(470, 0.08, 0.2, 204);
       var clave = memo('clv', function () { return D.clave(sr, { f: 2500 }); }), cow = memo('cwb', function () { return D.cowbell(sr, { f1: 540, f2: 800, dec: 0.25 }); }), shk = memo('shk', function () { return D.shaker(sr, { f: 6500, att: 0.012, dec: 0.05 }); });
+      setPart('perc');
       for (var lb = 0; lb < def.bars; lb++) {
         hits('X..x..x...x.x...', lb, function (i, v, t) { add(clave, t, 0.5 * v); });
         hits('x...x...x...x...', lb, function (i, v, t) { add(cow, t, 0.3 * v); });
@@ -1713,12 +1773,28 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     // vinyl dust under the whole loop, then warm low-pass + gentle saturation
     if (!NOVINYL[id]) {
       var vin = memo('vin', function () { return D.vinylCrackle(sr); });
-      for (var t0 = 0; t0 < def.bars * 4 * beat; t0 += vin.length / sr) add(vin, t0, 0.16);
+      setPart('crackle');
+      for (var t0 = 0; t0 < def.bars * 4 * beat; t0 += vin.length / sr) add(vin, t0, 1);
     }
-    var z1 = 0, z2 = 0, a = 1 - Math.exp(-2 * Math.PI * (NOVINYL[id] ? 10500 : 8200) / sr), pk = 0, i;
-    for (i = 0; i < N; i++) { z1 += a * (out[i] - z1); z2 += a * (z1 - z2); out[i] = Math.tanh(z2 * 0.85); }
-    for (i = 0; i < N; i++) { var q = Math.abs(out[i]); if (q > pk) pk = q; }
-    var g = pk > 0 ? 0.9 / pk : 1; for (i = 0; i < N; i++) out[i] *= g;
+    // ---- auto-mix: balance every part against the drums, then a mastering-style finish ----
+    var TARGET_DB = { drums: 0, bass: -7.5, harmony: -3.5, skank: -4.5, perc: -5, crackle: -28 };
+    function rmsHP(buf) { var a = 1 - Math.exp(-2 * Math.PI * 40 / sr), lp = 0, sum = 0, i; for (i = 0; i < N; i++) { lp += a * (buf[i] - lp); var v = buf[i] - lp; sum += v * v; } return Math.sqrt(sum / N); }
+    var names = Object.keys(parts), ref = parts.drums ? rmsHP(parts.drums) : 0, i, q;
+    if (!ref) names.forEach(function (n) { ref = Math.max(ref, rmsHP(parts[n])); });
+    names.forEach(function (n) {
+      var r = rmsHP(parts[n]); if (r < 1e-7) return;
+      var g = ref * Math.pow(10, (TARGET_DB[n] == null ? -6 : TARGET_DB[n]) / 20) / r, bf = parts[n];
+      for (q = 0; q < N; q++) out[q] += bf[q] * g;
+    });
+    // 30 Hz high-pass (no sub rumble), gentle high roll-off, then level to about -15 dBFS RMS with a soft ceiling
+    var hpA = 1 - Math.exp(-2 * Math.PI * 30 / sr), hl = 0, lpA = 1 - Math.exp(-2 * Math.PI * (NOVINYL[id] ? 12000 : 10000) / sr), z1 = 0, z2 = 0;
+    for (i = 0; i < N; i++) { hl += hpA * (out[i] - hl); var hv = out[i] - hl; z1 += lpA * (hv - z1); z2 += lpA * (z1 - z2); out[i] = z2; }
+    var tot = 0, pk = 0; for (i = 0; i < N; i++) { tot += out[i] * out[i]; var aa = Math.abs(out[i]); if (aa > pk) pk = aa; }
+    var gain = 0.178 / (Math.sqrt(tot / N) || 1e-6); if (pk * gain > 2.4) gain = 2.4 / pk;
+    var knee = Math.tanh(0.8);
+    for (i = 0; i < N; i++) out[i] = Math.tanh(out[i] * gain * 0.8) / knee;
+    pk = 0; for (i = 0; i < N; i++) { var a2 = Math.abs(out[i]); if (a2 > pk) pk = a2; }
+    if (pk > 0.97) { var sc = 0.97 / pk; for (i = 0; i < N; i++) out[i] *= sc; }
     return { id: id, name: def.name, bpm: def.bpm, bars: def.bars, data: out, sampleRate: sr, desc: def.desc };
   }
 
@@ -2116,7 +2192,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
 
   function defaultFx() {
     return {
-      master: 0.8, limiter: -2.5,
+      master: 0.8, limiter: -1, glue: -18,
       filter: 0, res: 0.25, morph: 0,
       delay: 0, delayTime: '1/8d', delayFb: 0.42,
       reverb: 0, reverbSize: 'M',
@@ -2166,10 +2242,17 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     this.eqLo = bq('lowshelf', 120); this.eqMid = bq('peaking', 1000, 0.9); this.eqHi = bq('highshelf', 7000);
     this.pre.connect(this.eqLo); this.eqLo.connect(this.eqMid); this.eqMid.connect(this.eqHi);
 
+    // master bus: headroom → 25 Hz high-pass → gentle glue compressor → make-up → soft-knee limiter (4x oversampled)
+    this.pre.gain.value = 0.55;
+    this.hp25 = bq('highpass', 25, 0.7);
     this.comp = ctx.createDynamicsCompressor();
-    this.comp.knee.value = 0; this.comp.ratio.value = 20; this.comp.attack.value = 0.002; this.comp.release.value = 0.12;
+    this.comp.knee.value = 10; this.comp.ratio.value = 3; this.comp.attack.value = 0.015; this.comp.release.value = 0.2;
+    this.makeup = g(); this.makeup.gain.value = 1.6;
+    this.clipIn = g(); this.clipIn.gain.value = 0.5;
+    this.clip = ctx.createWaveShaper(); this.clip.oversample = '4x'; this._clipKey = null;
     this.out = g();
-    this.eqHi.connect(this.comp); this.comp.connect(this.out);
+    this.eqHi.connect(this.hp25); this.hp25.connect(this.comp); this.comp.connect(this.makeup);
+    this.makeup.connect(this.clipIn); this.clipIn.connect(this.clip); this.clip.connect(this.out);
 
     this._curveKey = '';
     this.apply(fx, bpm, true);
@@ -2231,7 +2314,9 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     this._route('rev', rev > 0.001); this._route('del', del > 0.001);
 
     s(this.eqLo.gain, clamp(fx.eqLo || 0, -12, 12), im, at); s(this.eqMid.gain, clamp(fx.eqMid || 0, -12, 12), im, at); s(this.eqHi.gain, clamp(fx.eqHi || 0, -12, 12), im, at);
-    s(this.comp.threshold, clamp(fx.limiter, -24, 0), im, at);
+    s(this.comp.threshold, clamp(fx.glue == null ? -18 : fx.glue, -40, 0), im, at);
+    var ck = String(Math.round(clamp(fx.limiter == null ? -1 : fx.limiter, -9, 0) * 10));
+    if (ck !== this._clipKey) { this.clip.curve = this._clipCurve(clamp(fx.limiter == null ? -1 : fx.limiter, -9, 0)); this._clipKey = ck; }
     s(this.out.gain, clamp(fx.master, 0, 1.2), im, at);
     for (var i = 0; i < K.NBANKS; i++) s(this.bankIn[i].gain, fx.bankMute[i] ? 0 : (fx.bankVol[i] == null ? 1 : fx.bankVol[i]), im, at);
   };
@@ -2252,6 +2337,16 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     } else if (name === 'shaper') { if (on) this.hp.connect(this.shaper); else try { this.hp.disconnect(this.shaper); } catch (e) { /* noop */ } }
     else if (name === 'rev') { if (on) this.bus.connect(this.rSend); else try { this.bus.disconnect(this.rSend); } catch (e) { /* noop */ } }
     else if (name === 'del') { if (on) this.bus.connect(this.dSend); else try { this.bus.disconnect(this.dSend); } catch (e) { /* noop */ } }
+  };
+
+  /** Soft-knee limiter curve: linear up to 60% of the ceiling, then a smooth tanh roll-off that never exceeds the ceiling. Input is pre-scaled by 0.5, so the curve spans -2..+2. */
+  Chain.prototype._clipCurve = function (ceilDb) {
+    var N = 4096, c = new Float32Array(N), ceil = Math.pow(10, ceilDb / 20), t = ceil * 0.6, i;
+    for (i = 0; i < N; i++) {
+      var x = (i / (N - 1) * 2 - 1) * 2, a = Math.abs(x), y = a < t ? a : t + (ceil - t) * Math.tanh((a - t) / (ceil - t));
+      c[i] = x < 0 ? -y : y;
+    }
+    return c;
   };
 
   Chain.prototype._curve = function (drive, crush) {
@@ -2445,6 +2540,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
         K.generateKit(b0, sr).forEach(function (sp) {
           var pd = self2.pads[sp.id]; pd.loading = false;
           if (!sp.data) return;
+          pd.factoryGain = sp.gain; if (!pd.user && pd.ref == null) pd.gain = sp.gain;   // loudness-balanced gain from the kit generator
           var b = ctx.createBuffer(1, sp.data.length, sr); b.copyToChannel(sp.data, 0);
           pd.factory = b; if (!pd.user && pd.ref == null) pd.buffer = b;
         });
@@ -2813,12 +2909,12 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
   };
 
   /* ---- pad editing ---- */
-  Engine.prototype.setPadSample = function (id, data, sr, name) {
-    var pad = this.pads[id], ctx = this.ctx, max = Math.floor(sr * 12);
+  Engine.prototype.setPadSample = function (id, data, sr, name, opts) {
+    var pad = this.pads[id], ctx = this.ctx, max = Math.floor(sr * 12), ref = opts && opts.ref > 0 ? opts.ref : 0;
     if (data.length > max) data = data.subarray(0, max);
     var peak = 0, i;
     for (i = 0; i < data.length; i++) { var a = Math.abs(data[i]); if (a > peak) peak = a; }
-    var g = peak > 0 ? 0.92 / peak : 1, pcm = new Int16Array(data.length), f = new Float32Array(data.length);
+    var g = ref ? Math.min(0.92 / ref, 0.98 / Math.max(peak, 1e-6)) : (peak > 0 ? 0.92 / peak : 1), pcm = new Int16Array(data.length), f = new Float32Array(data.length);
     for (i = 0; i < data.length; i++) { f[i] = data[i] * g; }
     var fade = Math.min(f.length, Math.floor(sr * 0.004));
     for (i = 0; i < fade; i++) f[f.length - 1 - i] *= i / fade;
@@ -2856,7 +2952,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
   Engine.prototype.resetPad = function (id) {
     var pad = this.pads[id], K0 = K.KITS[pad.bank][pad.index];
     pad.buffer = pad.factory; pad.user = null; pad.ref = null; pad.name = K0.name; pad.choke = pad.factoryChoke;
-    pad.level = 1; pad.tune = 0; pad.decay = 1; pad.pan = 0; pad.rev = false; pad._rev = null; pad._pk = null; pad.gain = K0.gain; pad.corners = [null, null, null, null];
+    pad.level = 1; pad.tune = 0; pad.decay = 1; pad.pan = 0; pad.rev = false; pad._rev = null; pad._pk = null; pad.gain = pad.factoryGain != null ? pad.factoryGain : K0.gain; pad.corners = [null, null, null, null];
   };
   /** Points a pad at a factory sound (persisted as a reference). */
   Engine.prototype.assignFactory = function (toId, fromId) {
@@ -3175,7 +3271,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     }
     var fx = p.fx || {};
     out.fx = {
-      master: num(fx.master, 0.8, 0, 1.2), limiter: num(fx.limiter, -2.5, -24, 0), filter: num(fx.filter, 0, -1, 1), res: num(fx.res, 0.25, 0, 1),
+      master: num(fx.master, 0.8, 0, 1.2), limiter: num(fx.limiter, -1, -24, 0), glue: num(fx.glue, -18, -40, 0), filter: num(fx.filter, 0, -1, 1), res: num(fx.res, 0.25, 0, 1),
       morph: 0, delay: num(fx.delay, 0, 0, 1), delayTime: ['1/16', '1/8', '1/8d', '1/4', '1/4d'].indexOf(fx.delayTime) >= 0 ? fx.delayTime : '1/8d',
       delayFb: num(fx.delayFb, 0.42, 0, 0.85), reverb: num(fx.reverb, 0, 0, 1), reverbSize: ['S', 'M', 'L'].indexOf(fx.reverbSize) >= 0 ? fx.reverbSize : 'M',
       drive: num(fx.drive, 0, 0, 1), crush: num(fx.crush, 0, 0, 1), crackle: num(fx.crackle, 0, 0, 1),
@@ -3260,7 +3356,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
   var eng = new E.Engine();
   var clamp = E.clamp;
 
-  var VERSION = '1.4.1';
+  var VERSION = '1.4.2';
   var DONATE_URL = 'https://www.paypal.com/donate/?business=K4J63NP3HZRQQ&no_recurring=0&currency_code=AUD';
   var KIT_SHORT = ['A · 909', 'B · 808', 'C · 707', 'D · 606', 'E · DMX', 'F · CR-78', 'G · KEYS', 'H · FX', 'I · BASS', 'J · SYNTH', 'K · SOUL', 'L · WORLD', 'U1', 'U2', 'U3', 'U4', 'U5', 'U6', 'U7', 'U8', 'U9', 'U10', 'U11', 'U12', 'U13', 'U14', 'U15', 'U16', 'M · CHORDS', 'N · SOUL CHORDS', 'O · PADS', 'P · LEADS'];
   function kn(b) { return (ui.kitNames && ui.kitNames[b]) || KIT_SHORT[b]; }
@@ -3671,10 +3767,11 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
       padDrag = (!ui.lv.on && !ui.padMute && !ui.erase && eng.pads[id].buffer) ? { id: id, x: e.clientX, y: e.clientY, pid: e.pointerId, key: key, prevSel: ui.sel } : null;
       triggerPad(idx, velFor(e, el), key, ui.corners ? zoneOf(e, el) : null);
       if (navigator.vibrate) navigator.vibrate(8);
+      if (padDrag) { var pd0 = padDrag; watchDrag(e, { payload: { type: 'pad', id: pd0.id }, label: eng.pads[pd0.id].name, hue: hue(pd0.id), before: function () { eng.release(pd0.key); if (ui.sel !== pd0.prevSel) selectPad(pd0.prevSel); padDrag = null; } }); }
     });
     refs.pads.addEventListener('pointermove', function (e) {
       if (!padDrag || e.pointerId !== padDrag.pid) return;
-      if (Math.hypot(e.clientX - padDrag.x, e.clientY - padDrag.y) > 14) {
+      if (false) {
         var d = padDrag; padDrag = null; eng.release(d.key);
         if (ui.sel !== d.prevSel) selectPad(d.prevSel); // dragging must not change which pad the editor is showing
         beginDrag(e, { type: 'pad', id: d.id }, eng.pads[d.id].name, hue(d.id));
@@ -3701,6 +3798,16 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
 
   /* ---- drag & drop (touch + mouse + pen): pads, chop slices and library sounds onto pads / lanes ---- */
   var drag = null;
+  /** Touch: press and hold ~0.4 s to pick something up (moving sooner is just a tap or a scroll). Mouse/pen: drag after 8 px. */
+  function watchDrag(e, o) {
+    var sx = e.clientX, sy = e.clientY, pid = e.pointerId, touch = e.pointerType === 'touch', timer = null, done = false, last = e;
+    function cleanup() { done = true; clearTimeout(timer); window.removeEventListener('pointermove', mv, true); window.removeEventListener('pointerup', end, true); window.removeEventListener('pointercancel', end, true); }
+    function start(ev) { cleanup(); if (o.before) o.before(); if (touch && navigator.vibrate) navigator.vibrate(14); beginDrag(ev, o.payload, o.label, o.hue); }
+    function mv(ev) { if (ev.pointerId !== pid || done) return; last = ev; var d = Math.hypot(ev.clientX - sx, ev.clientY - sy); if (touch) { if (d > 14) cleanup(); } else if (d > 8) start(ev); }
+    function end(ev) { if (ev.pointerId === pid) cleanup(); }
+    window.addEventListener('pointermove', mv, true); window.addEventListener('pointerup', end, true); window.addEventListener('pointercancel', end, true);
+    if (touch) timer = setTimeout(function () { if (!done) start(last); }, 400);
+  }
   function beginDrag(e, payload, label, hueV) {
     endDrag();
     var ghost = h('div', { class: 'dragghost mono', style: '--h:' + hueV }, label || 'sound');
@@ -3768,7 +3875,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     else if (payload.type === 'lib') { ok = eng.copyPad(payload.id, toId); msg = eng.pads[payload.id].name + ' → ' + kn(Math.floor(toId / 16)) + ' pad ' + (toId % 16 + 1); }
     else if (payload.type === 'slice') {
       var d = chopSliceData(payload.index);
-      if (d) { eng.setPadSample(toId, d.data, d.sr, 'Chop ' + (payload.index + 1)); ok = true; msg = 'Slice ' + (payload.index + 1) + ' → ' + kn(Math.floor(toId / 16)) + ' pad ' + (toId % 16 + 1); }
+      if (d) { eng.setPadSample(toId, d.data, d.sr, 'Chop ' + (payload.index + 1), { ref: chop.mode === 'oneshot' ? 0 : chop.peak }); ok = true; msg = 'Slice ' + (payload.index + 1) + ' → ' + kn(Math.floor(toId / 16)) + ' pad ' + (toId % 16 + 1); }
     }
     if (!ok) { toast('Nothing to drop'); return; }
     renderKits(); renderPads(); if (ui.tab === 'pad' || ui.tab === 'seq') renderPanel(); markDirty();
@@ -4400,7 +4507,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
 
   /* ---------- CHOP ---------- */
 
-  var chop = { ends: [], allOS: null, key: null, buf: null, mono: null, sr: 44100, name: '', an: null, bpm: 0, bars: 0, offset: 0, sliceBeats: 0.25, start: 0, mode: 'grid', sens: 0.55, onsets: [], marks: [], sel: -1, dest: 12, exact: false, conf: 0 };
+  var chop = { peak: 1, ends: [], allOS: null, key: null, buf: null, mono: null, sr: 44100, name: '', an: null, bpm: 0, bars: 0, offset: 0, sliceBeats: 0.25, start: 0, mode: 'grid', sens: 0.55, onsets: [], marks: [], sel: -1, dest: 12, exact: false, conf: 0 };
   var chopPlay = null;
 
   function decodeFile(file) {
@@ -4425,7 +4532,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
 
   function loadChopBuffer(buf, name, known, quiet, auto) {
     stopChopPlay();
-    chop.buf = buf; chop.mono = toMono(buf); chop.sr = buf.sampleRate; chop.name = String(name || 'Loop').slice(0, 24); chop.sel = -1; chop.start = 0; chop.mode = 'grid';
+    chop.buf = buf; chop.mono = toMono(buf); chop.sr = buf.sampleRate; chop.peak = 0.001; for (var pi = 0; pi < chop.mono.length; pi++) { var pa = Math.abs(chop.mono[pi]); if (pa > chop.peak) chop.peak = pa; } chop.name = String(name || 'Loop').slice(0, 24); chop.sel = -1; chop.start = 0; chop.mode = 'grid';
     var dur = buf.duration; chop.an = null;
     try { chop.an = DCChop.analyse(chop.mono, chop.sr); } catch (e) { chop.an = null; }
     var an = chop.an;
@@ -4655,7 +4762,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     eng.clearBank(dest);
     for (i = 0; i < chop.marks.length && i < 16; i++) {
       var d = chopSliceData(i); if (!d) continue;
-      eng.setPadSample(dest * 16 + i, d.data, d.sr, 'Chop ' + (i + 1)); made++;
+      eng.setPadSample(dest * 16 + i, d.data, d.sr, 'Chop ' + (i + 1), { ref: chop.mode === 'oneshot' ? 0 : chop.peak }); made++;
     }
     eng.kitKey[dest] = chop.key ? { root: chop.key.root, minor: chop.key.minor } : null; eng.kitTranspose[dest] = 0;
     if (K.isUser(dest)) ui.kitNames[dest] = chop.name.replace(/[^A-Za-z0-9 \-+]/g, '').trim().slice(0, 12) || ('CHOP ' + (dest - 11));
@@ -4705,16 +4812,18 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
   /* ---------- MIC → CHOPPER ---------- */
 
   var mic = { active: false }, micTake = 0, workletReady = null;
-  var WORKLET = "class R extends AudioWorkletProcessor{constructor(){super();this.on=false;this.start=0;this.n=0;this.max=0;this.port.onmessage=function(e){};var self=this;this.port.onmessage=function(e){var d=e.data;if(d.cmd==='arm'){self.on=true;self.start=d.start;self.max=d.max;self.n=0;}else if(d.cmd==='stop'){self.on=false;self.port.postMessage({done:true});}};}process(i){var inp=i[0]&&i[0][0];if(!inp||!this.on)return true;var f=currentFrame,len=inp.length,from=0;if(f+len<=this.start)return true;if(f<this.start)from=this.start-f;var c=inp.slice(from);if(this.max&&this.n+c.length>this.max)c=c.slice(0,this.max-this.n);this.n+=c.length;this.port.postMessage({chunk:c},[c.buffer]);if(this.max&&this.n>=this.max){this.on=false;this.port.postMessage({done:true});}return true;}}registerProcessor('dc-rec',R);";
+  var WORKLET = "class R extends AudioWorkletProcessor{constructor(){super();this.on=false;this.start=0;this.n=0;this.max=0;var self=this;this.port.onmessage=function(e){var d=e.data;if(d.cmd==='arm'){self.on=true;self.start=d.start;self.max=d.max;self.n=0;}else if(d.cmd==='stop'){self.on=false;self.port.postMessage({done:true});}};}process(i){var inp=i[0]&&i[0][0];if(!inp||!this.on)return true;var f=currentFrame,len=inp.length,from=0;if(f+len<=this.start)return true;if(f<this.start)from=this.start-f;var c=inp.slice(from);if(this.max&&this.n+c.length>this.max)c=c.slice(0,this.max-this.n);this.n+=c.length;this.port.postMessage({chunk:c},[c.buffer]);if(this.max&&this.n>=this.max){this.on=false;this.port.postMessage({done:true});}return true;}}registerProcessor('dc-rec',R);";
   function loadWorklet() {
     if (!workletReady) workletReady = eng.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' })));
     return workletReady;
   }
   function micCleanup() {
     var m = mic; m.active = false;
+    clearTimeout(m.mrTimer);
     try { if (m.stream) m.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { /* noop */ }
     try { if (m.node) { m.node.port.onmessage = null; m.node.disconnect(); } if (m.proc) { m.proc.onaudioprocess = null; m.proc.disconnect(); } if (m.mute) m.mute.disconnect(); if (m.src) m.src.disconnect(); } catch (e) { /* noop */ }
     try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { /* noop */ }
+    if (eng.ctx && eng.ctx.state !== 'running') { try { eng.ctx.resume(); } catch (e) { /* noop */ } }
     if (ui.tab === 'chop') syncMicUI();
   }
   function syncMicUI() {
@@ -4722,68 +4831,122 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     b.classList.toggle('on', mic.active); b.textContent = mic.active ? '■ STOP' : '● RECORD';
     if (!mic.active && refs.micStatus) { refs.micStatus.textContent = 'Ready'; if (refs.micMeter) { refs.micMeter.firstChild.style.width = '0%'; refs.micMeter.classList.remove('clip'); } }
   }
+  function micError(err) {
+    var n = err && err.name ? err.name : '';
+    mic.active = false; syncMicUI();
+    if (n === 'NotAllowedError' || n === 'PermissionDeniedError' || n === 'SecurityError') toast('Microphone is blocked. On iPhone: Settings → Safari → Microphone → Allow (or tap aA → Website Settings), then try again.');
+    else if (n === 'NotFoundError' || n === 'DevicesNotFoundError') toast('No microphone was found on this device.');
+    else if (n === 'NotReadableError' || n === 'TrackStartError') toast('The microphone is being used by another app. Close it and try again.');
+    else toast('Could not start the microphone' + (n ? ' (' + n + ')' : '') + '.');
+  }
   function micMeterTick() {
     if (!mic.an || !refs.micMeter || !refs.micMeter.isConnected) return;
     mic.an.getFloatTimeDomainData(mic.td);
     var pk = 0, i; for (i = 0; i < mic.td.length; i++) { var a = Math.abs(mic.td[i]); if (a > pk) pk = a; }
+    if (pk > mic.peakSeen) mic.peakSeen = pk;
     refs.micMeter.firstChild.style.width = Math.min(100, Math.round(pk * 160)) + '%'; refs.micMeter.classList.toggle('clip', pk > 0.97);
     var t = eng.ctx.currentTime, beat = 60 / mic.bpm;
     if (mic.click) {
       if (t < mic.startT) refs.micStatus.textContent = 'Count-in… ' + Math.max(1, Math.min(4, Math.floor((t - mic.t0) / beat) + 1));
       else refs.micStatus.textContent = 'Recording bar ' + Math.min(mic.bars, Math.floor((t - mic.startT) / (4 * beat)) + 1) + ' of ' + mic.bars + ' · ' + mic.bpm + ' BPM';
-    } else refs.micStatus.textContent = 'Recording… ' + (mic.n / mic.sr).toFixed(1) + ' s  (tap STOP to finish)';
+    } else refs.micStatus.textContent = 'Recording… ' + Math.max(0, t - mic.startT).toFixed(1) + ' s  (tap STOP to finish)';
+    // watchdog: the low-level recorder delivered nothing (seen on some iPhones) -> restart with the browser's own recorder
+    if (!mic.kind || mic.kind === 'raw') { if (mic.n === 0 && t > mic.startT + 1.2) { micRestartWithMR(); return; } }
+    if (t > mic.startT + 2.5 && mic.peakSeen < 0.0005 && !mic.warned) { mic.warned = true; toast('No sound from the microphone — check it is not muted or covered, and that the Silent switch / volume is not blocking input.'); }
   }
-  function micStop() { if (!mic.active) return; if (mic.node) mic.node.port.postMessage({ cmd: 'stop' }); else micFinish(); }
+  function micRestartWithMR() { micCleanup(); ui.micForceMR = true; toast('Switching to the compatibility recorder…'); setTimeout(micStart, 250); }
+  function micStop() {
+    if (!mic.active) return;
+    if (mic.kind === 'mr') { try { if (mic.mr.state !== 'inactive') mic.mr.stop(); } catch (e) { micFinishMR(); } }
+    else if (mic.node) mic.node.port.postMessage({ cmd: 'stop' });
+    else micFinish();
+  }
+  function micDeliver(data, sr, complete, m) {
+    if (data.length < sr * 0.1) { toast('Nothing was recorded'); return; }
+    var buf = eng.ctx.createBuffer(1, data.length, sr); buf.copyToChannel(data, 0);
+    micTake++;
+    loadChopBuffer(buf, 'Mic take ' + micTake, complete ? { bpm: m.bpm, bars: m.bars } : undefined, false, true);
+    if (!(ui.autoChop && firstEmptyUserKit() >= 0)) toast('Recorded ' + (data.length / sr).toFixed(1) + ' s — ' + (complete ? 'cut on the ' + m.bpm + ' BPM grid' : 'slices ready'));
+  }
   function micFinish() {
     if (!mic.active) return;
     var m = mic, total = 0, p = 0; m.active = false;
     m.chunks.forEach(function (c) { total += c.length; });
-    var out = new Float32Array(m.click ? Math.max(total, 0) : total);
-    m.chunks.forEach(function (c) { var take = Math.min(c.length, out.length - p); if (take > 0) { out.set(c.subarray(0, take), p); p += take; } });
-    var complete = m.click && p >= m.max - 2, data = out.subarray(0, p);
+    var out = new Float32Array(total);
+    m.chunks.forEach(function (c) { out.set(c, p); p += c.length; });
+    var complete = m.click && p >= m.max - 2;
     micCleanup();
-    if (data.length < m.sr * 0.1) { toast('Nothing was recorded'); return; }
-    var buf = eng.ctx.createBuffer(1, data.length, m.sr); buf.copyToChannel(data, 0);
-    micTake++;
-    loadChopBuffer(buf, 'Mic take ' + micTake, complete ? { bpm: m.bpm, bars: m.bars } : undefined, false, true);
-    if (!(ui.autoChop && firstEmptyUserKit() >= 0)) toast('Recorded ' + (data.length / m.sr).toFixed(1) + ' s — ' + (complete ? 'cut on the ' + m.bpm + ' BPM grid' : 'slices ready'));
+    micDeliver(out, m.sr, complete, m);
   }
+  /** Compatibility path: the browser's own MediaRecorder (compressed audio, decoded afterwards). */
+  function micFinishMR() {
+    var m = mic; if (!m.active) return; m.active = false;
+    var blob = new Blob(m.mrChunks || [], { type: m.mr && m.mr.mimeType || 'audio/mp4' });
+    micCleanup();
+    blob.arrayBuffer().then(function (ab) {
+      return new Promise(function (res, rej) { var pr = eng.ctx.decodeAudioData(ab, res, rej); if (pr && pr.then) pr.then(res, rej); });
+    }).then(function (buf) {
+      var n = buf.length, d = new Float32Array(n), c, i;
+      for (c = 0; c < buf.numberOfChannels; c++) { var ch = buf.getChannelData(c); for (i = 0; i < n; i++) d[i] += ch[i] / buf.numberOfChannels; }
+      var complete = false, data = d;
+      if (m.click) { // cut the bars out of the take: they begin after the count-in
+        var off = Math.round(((m.startT - m.t0) + (ui.micLatency || 0) / 1000) * buf.sampleRate), len = Math.round(m.bars * 4 * (60 / m.bpm) * buf.sampleRate);
+        if (d.length >= off + len * 0.97) { data = d.subarray(off, Math.min(d.length, off + len)); complete = data.length >= len - 2; }
+      }
+      micDeliver(data, buf.sampleRate, complete, { bpm: m.bpm, bars: m.bars });
+    }).catch(function () { toast('The recording could not be read. Try again, or load an audio file instead.'); });
+  }
+
   function micStart() {
     if (mic.active) { micStop(); return; }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast('Microphone recording is not supported in this browser'); return; }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast(window.isSecureContext === false ? 'Microphone recording needs a secure (https) connection.' : 'This browser cannot record from the microphone.'); return; }
     eng.unlock();
-    navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } }).then(function (stream) {
-      try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (e) { /* noop */ }
-      var ctx = eng.ctx, sr = ctx.sampleRate, src = ctx.createMediaStreamSource(stream), an = ctx.createAnalyser(); an.fftSize = 1024; src.connect(an);
-      var click = ui.micMode === 'click', bpm = eng.bpm, beat = 60 / bpm, bars = ui.micBars, countBeats = click && ui.micCount ? 4 : 0;
-      var t0 = ctx.currentTime + (click ? 0.25 : 0), startT = t0 + countBeats * beat, max = click ? Math.round(bars * 4 * beat * sr) : Math.round(60 * sr);
-      var lat = Math.round((ui.micLatency || 0) / 1000 * sr), mute = ctx.createGain(); mute.gain.value = 0;
-      mic = { active: true, stream: stream, src: src, an: an, mute: mute, chunks: [], n: 0, sr: sr, click: click, bars: bars, bpm: bpm, t0: t0, startT: startT, max: max, td: new Float32Array(1024) };
-      if (click) { var total = countBeats + bars * 4; for (var i = 0; i < total; i++) eng._click(t0 + i * beat, i % 4 === 0); }
-      function fallback() {
-        var proc = ctx.createScriptProcessor(2048, 1, 1), skip = Math.max(0, Math.round((startT - ctx.currentTime) * sr)) - lat; mic.proc = proc;
-        proc.onaudioprocess = function (e) {
-          if (!mic.active) return;
-          var d = e.inputBuffer.getChannelData(0), from = 0;
-          if (skip > 0) { if (skip >= d.length) { skip -= d.length; return; } from = skip; skip = 0; }
-          var c = new Float32Array(d.subarray(from));
-          if (mic.max && mic.n + c.length > mic.max) c = c.subarray(0, mic.max - mic.n);
-          mic.chunks.push(c); mic.n += c.length;
-          if (mic.max && mic.n >= mic.max) micFinish();
-        };
-        src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
-      }
-      if (ctx.audioWorklet && window.AudioWorkletNode) {
-        loadWorklet().then(function () {
-          var node = new AudioWorkletNode(ctx, 'dc-rec', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
-          node.port.onmessage = function (e) { if (e.data.chunk) { mic.chunks.push(e.data.chunk); mic.n += e.data.chunk.length; } if (e.data.done) micFinish(); };
-          src.connect(node); node.connect(mute); mute.connect(ctx.destination); mic.node = node;
-          // arm at the exact audio frame where bar 1 begins (shifted by the latency compensation)
-          node.port.postMessage({ cmd: 'arm', start: Math.round(startT * sr) + lat, max: max });
-        }).catch(function () { fallback(); });
-      } else fallback();
-      syncMicUI();
-    }).catch(function () { toast('Microphone access was blocked. Allow it in your browser settings.'); });
+    if (refs.micStatus) refs.micStatus.textContent = 'Allow the microphone when your browser asks…';
+    function gum(c) { return navigator.mediaDevices.getUserMedia(c); }
+    gum({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } })
+      .catch(function (err) { return err && (err.name === 'OverconstrainedError' || err.name === 'TypeError') ? gum({ audio: true }) : Promise.reject(err); })
+      .then(function (stream) { var rs = eng.ctx.resume(); return Promise.resolve(rs).then(function () { return stream; }, function () { return stream; }); })
+      .then(function (stream) {
+        try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (e) { /* noop */ }
+        var ctx = eng.ctx, sr = ctx.sampleRate, src = ctx.createMediaStreamSource(stream), an = ctx.createAnalyser(); an.fftSize = 1024; src.connect(an);
+        var click = ui.micMode === 'click', bpm = eng.bpm, beat = 60 / bpm, bars = ui.micBars, countBeats = click && ui.micCount ? 4 : 0;
+        var t0 = ctx.currentTime + (click ? 0.25 : 0), startT = t0 + countBeats * beat, max = click ? Math.round(bars * 4 * beat * sr) : Math.round(60 * sr);
+        var lat = Math.round((ui.micLatency || 0) / 1000 * sr), mute = ctx.createGain(); mute.gain.value = 0;
+        mic = { active: true, stream: stream, src: src, an: an, mute: mute, chunks: [], n: 0, sr: sr, click: click, bars: bars, bpm: bpm, t0: t0, startT: startT, max: max, td: new Float32Array(1024), peakSeen: 0, kind: 'raw' };
+        if (click) { var total = countBeats + bars * 4; for (var i = 0; i < total; i++) eng._click(t0 + i * beat, i % 4 === 0); }
+        function viaMR() {
+          if (!window.MediaRecorder) { toast('Recording is not supported in this browser.'); micCleanup(); return; }
+          var mr; try { mr = new MediaRecorder(stream); } catch (e) { toast('Recording is not supported in this browser.'); micCleanup(); return; }
+          mic.kind = 'mr'; mic.mr = mr; mic.mrChunks = [];
+          mr.ondataavailable = function (e) { if (e.data && e.data.size) mic.mrChunks.push(e.data); };
+          mr.onstop = micFinishMR; mr.start(200);
+          mic.mrTimer = setTimeout(function () { try { if (mr.state !== 'inactive') mr.stop(); } catch (e) { /* noop */ } }, (click ? (startT - ctx.currentTime) * 1000 + max / sr * 1000 + 400 : 60000));
+        }
+        function viaScript() {
+          var proc = ctx.createScriptProcessor(2048, 1, 1), skip = Math.max(0, Math.round((startT - ctx.currentTime) * sr)) + lat; mic.proc = proc;
+          proc.onaudioprocess = function (e) {
+            if (!mic.active) return;
+            var d = e.inputBuffer.getChannelData(0), from = 0;
+            if (skip > 0) { if (skip >= d.length) { skip -= d.length; return; } from = skip; skip = 0; }
+            var c = new Float32Array(d.subarray(from));
+            if (mic.max && mic.n + c.length > mic.max) c = c.subarray(0, mic.max - mic.n);
+            mic.chunks.push(c); mic.n += c.length;
+            if (mic.max && mic.n >= mic.max) micFinish();
+          };
+          src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+        }
+        if (ui.micForceMR) { ui.micForceMR = false; viaMR(); }
+        else if (ctx.audioWorklet && window.AudioWorkletNode) {
+          loadWorklet().then(function () {
+            var node = new AudioWorkletNode(ctx, 'dc-rec', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+            node.port.onmessage = function (e) { if (e.data.chunk) { mic.chunks.push(e.data.chunk); mic.n += e.data.chunk.length; } if (e.data.done) micFinish(); };
+            src.connect(node); node.connect(mute); mute.connect(ctx.destination); mic.node = node;
+            node.port.postMessage({ cmd: 'arm', start: Math.round(startT * sr) + lat, max: max });   // exactly where bar 1 begins
+          }).catch(function () { if (ctx.createScriptProcessor) viaScript(); else viaMR(); });
+        } else if (ctx.createScriptProcessor) viaScript(); else viaMR();
+        syncMicUI();
+      })
+      .catch(micError);
   }
 
   function micCard() {
@@ -4873,8 +5036,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
       chop.marks.forEach(function (_, i) {
         var chip = h('button', { class: 'slice mono' + (i === chop.sel ? ' on' : ''), style: '--h:' + hue(chop.dest * 16 + i), 'data-slice': i, 'aria-label': 'Slice ' + (i + 1) + ' — tap to hear, drag onto a pad' }, i + 1);
         var d = null;
-        chip.addEventListener('pointerdown', function (e) { e.preventDefault(); d = { x: e.clientX, y: e.clientY, pid: e.pointerId }; try { chip.setPointerCapture(e.pointerId); } catch (x) { /* noop */ } });
-        chip.addEventListener('pointermove', function (e) { if (d && e.pointerId === d.pid && Math.hypot(e.clientX - d.x, e.clientY - d.y) > 10) { d = null; beginDrag(e, { type: 'slice', index: i }, 'Slice ' + (i + 1), hue(chop.dest * 16 + i)); } });
+        chip.addEventListener('pointerdown', function (e) { e.preventDefault(); d = { pid: e.pointerId }; watchDrag(e, { payload: { type: 'slice', index: i }, label: 'Slice ' + (i + 1), hue: hue(chop.dest * 16 + i), before: function () { d = null; } }); });
         chip.addEventListener('pointerup', function () { if (d) { d = null; chop.sel = i; chopPreview(i); drawChop(); } });
         chip.addEventListener('pointercancel', function () { d = null; });
         strip.appendChild(chip);
@@ -5114,9 +5276,8 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
   function itemName(p) {
     var b = h('button', { class: 'it-name mono', title: 'Tap to audition · drag onto a pad', 'aria-label': p.name }, h('b', null, p.name), h('span', { class: 'dim tiny' }, kn(p.bank) + ' · ' + p.tag));
     var d = null;
-    b.addEventListener('pointerdown', function (e) { d = { x: e.clientX, y: e.clientY, pid: e.pointerId }; try { b.setPointerCapture(e.pointerId); } catch (x) { /* noop */ } });
-    b.addEventListener('pointermove', function (e) { if (d && e.pointerId === d.pid && Math.hypot(e.clientX - d.x, e.clientY - d.y) > 10) { d = null; beginDrag(e, { type: 'lib', id: p.id }, p.name, hue(p.id)); } });
-    b.addEventListener('pointerup', function () { if (d) { d = null; eng.unlock(); eng.play(p.id, eng.ctx.currentTime, 0.9); } });
+    b.addEventListener('pointerdown', function (e) { d = { pid: e.pointerId, x: e.clientX, y: e.clientY }; watchDrag(e, { payload: { type: 'lib', id: p.id }, label: p.name, hue: hue(p.id), before: function () { d = null; } }); });
+    b.addEventListener('pointerup', function (e) { if (d && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 12) { d = null; eng.unlock(); eng.play(p.id, eng.ctx.currentTime, 0.9); } d = null; });
     b.addEventListener('pointercancel', function () { d = null; });
     return b;
   }
@@ -5213,7 +5374,8 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
     }
     return h('div', { class: 'sec' },
       h('div', { class: 'card' }, h('h3', { class: 'mono' }, 'MASTER'),
-        range({ label: 'LIMITER', min: -24, max: 0, step: 0.5, value: fx.limiter, fmt: function (v) { return v.toFixed(1) + ' dB'; }, onInput: function (v) { eng.setFx({ limiter: v }); markDirty(); } }),
+        range({ label: 'BUS COMP', min: -36, max: -6, step: 1, value: fx.glue == null ? -18 : fx.glue, fmt: function (v) { return v + ' dB'; }, onInput: function (v) { eng.setFx({ glue: v }); markDirty(); } }),
+        range({ label: 'LIMITER CEILING', min: -6, max: 0, step: 0.5, value: fx.limiter, fmt: function (v) { return v.toFixed(1) + ' dB'; }, onInput: function (v) { eng.setFx({ limiter: v }); markDirty(); } }),
         eq('EQ LOW', 'eqLo'), eq('EQ MID', 'eqMid'), eq('EQ HIGH', 'eqHi'),
         h('div', { class: 'meters' }, h('div', null, h('span', { class: 'lbl mono' }, 'PEAK dBFS'), refs.mixPeak), h('div', null, h('span', { class: 'lbl mono' }, 'RMS dBFS'), refs.mixRms), h('div', null, h('span', { class: 'lbl mono' }, 'VOICES'), refs.mixVox)),
         h('p', { class: 'tiny dim' }, 'Meters read the real output signal. Keep peaks under −1 dB for clean exports.')),
@@ -5469,6 +5631,7 @@ body.carrying .pad, body.carrying .lane .ln, body.carrying .cz { outline: 1px da
       refs.resume.hidden = !(ui.started && s !== 'running');
     };
 
+    document.addEventListener('touchmove', function (e) { if (drag) e.preventDefault(); }, { passive: false });
     document.addEventListener('keydown', function (e) {
       if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || !ui.started) return;
       var t = e.target; if (t && (t.tagName === 'INPUT' && t.type !== 'range' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
